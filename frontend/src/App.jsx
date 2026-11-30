@@ -1,7 +1,6 @@
-// mottai/frontend/src/App.jsx　　　　ｄふぁああああああああああ
 import { useState, useEffect } from 'react';
 
-const API_BASE_URL = 'https://mottai.onrender.com'; // 自分たちのRender URL
+const API_BASE_URL = 'https://mottai.onrender.com/api/dashboard'; // 自分たちのRender URL
 
 function App() {
   const [data, setData] = useState(null);
