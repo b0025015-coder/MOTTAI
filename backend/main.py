@@ -18,9 +18,9 @@ app.add_middleware(
 # AIモデルの読み込み
 predictor = BreadPredictor("model.pkl")
 
-# 想定店舗（山口市周辺の座標例）
-LATITUDE = 34.178
-LONGITUDE = 131.473
+# 想定店舗（ちいかわ）
+LATITUDE = 35.72989937008397
+LONGITUDE = 139.71729923040274
 
 @app.get("/api/dashboard")
 def get_dashboard():
