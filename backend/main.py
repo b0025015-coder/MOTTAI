@@ -18,9 +18,9 @@ app.add_middleware(
 # AIモデルの読み込み
 predictor = BreadPredictor("model.pkl")
 
-# 想定店舗（ちいかわ）
-LATITUDE = 35.72989937008397
-LONGITUDE = 139.71729923040274
+# 想定店舗（秋田ドン・キホーテ）
+LATITUDE = 39.71503620385089
+LONGITUDE = 140.10996083058922
 
 @app.get("/api/dashboard")
 def get_dashboard():
