@@ -1,4 +1,4 @@
-# mottai/backend/main.py　ああああ
+# mottai/backend/main.py
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -20,14 +20,12 @@ predictor = BreadPredictor("model.pkl")
 LATITUDE = 34.178
 LONGITUDE = 131.473
 
-# C君からPOSTで送られてくるデータの型定義
 class PredictRequest(BaseModel):
     item_id: int
     baked_count: int
 
-# 気象データとAI計算を共通化するヘルパー関数
 def get_weather_and_predict(item_id: int, baked_count: int):
-    # past_days=1 を指定して「昨日」と「今日」のデータを両方取得する
+    # 1. 気象データの取得（昨日と今日）
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
         "latitude": LATITUDE,
@@ -38,7 +36,6 @@ def get_weather_and_predict(item_id: int, baked_count: int):
     }
     res = requests.get(url, params=params).json()
     
-    # index 0 が昨日、index 1 が今日
     yesterday_temp = res["daily"]["temperature_2m_max"][0]
     today_temp = res["daily"]["temperature_2m_max"][1]
     today_rain = res["daily"]["precipitation_sum"][1]
@@ -50,20 +47,30 @@ def get_weather_and_predict(item_id: int, baked_count: int):
     day_of_week = now.weekday()
     is_weekend = 1 if day_of_week in [5, 6] else 0
 
-    unsold_pred = predictor.predict_unsold(
+    # 2. 【ここを変更】基準の焼成数でAI予測を行い、売れ残り率を算出して比例計算する
+    base_counts = {101: 50, 102: 30, 103: 40}
+    base_baked = base_counts.get(item_id, 40)
+
+    base_unsold_pred = predictor.predict_unsold(
         item_id=item_id,
         day_of_week=day_of_week,
         is_weekend=is_weekend,
         temp_max=today_temp,
         temp_diff=temp_diff,
         is_rainy=is_rainy,
-        baked_count=baked_count
+        baked_count=base_baked
     )
+    base_rate = base_unsold_pred / base_baked
 
+    # 基準より多く焼きすぎた分は売れ残りやすくなる係数を加味して計算
+    over_bake_ratio = max(1.0, baked_count / base_baked)
+    adjusted_rate = min(0.95, base_rate * (over_bake_ratio ** 0.3))
+    unsold_pred = int(round(baked_count * adjusted_rate))
+
+    # 3. リスク判定と割引ルール（ここからは元と同じ）
     unsold_rate = unsold_pred / baked_count if baked_count > 0 else 0
     risk_level = "HIGH" if unsold_rate >= 0.3 else ("MEDIUM" if unsold_rate >= 0.15 else "LOW")
 
-    # 商品特性に応じた割引ルール（102:サンドイッチは足が早いので強めに割引）
     if item_id == 102 and unsold_rate >= 0.25:
         discount_rate, target_time = 40, "14:30"
     elif unsold_rate >= 0.3:
@@ -119,7 +126,6 @@ def get_dashboard():
         "alerts": alerts
     }
 
-# 新機能：C君から仕込み数の変更を受け取って再計算するAPI
 @app.post("/api/predict")
 def recalculate_predict(req: PredictRequest):
     result = get_weather_and_predict(req.item_id, req.baked_count)
