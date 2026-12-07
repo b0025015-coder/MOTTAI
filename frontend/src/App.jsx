@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 
-const API_BASE_URL = 'https://mottai-0jcp.onrender.com/api/dashboard'; // 自分たちのRender URL
+const API_BASE_URL = 'https://mottai-0jcp.onrender.com';
 
 function App() {
   const [data, setData] = useState(null);
