@@ -27,7 +27,7 @@ function App() {
       .catch((err) => console.error("取得エラー:", err));
   }, []);
 
-  // 焼成数を変更してバックエンドに再計算させる関数
+  // 焼成数を変更してDB更新＆再計算させる関数
   const handleCountChange = async (itemId, rawValue, category) => {
     const newCount = parseInt(rawValue, 10);
     if (isNaN(newCount) || newCount < 1) {
@@ -77,42 +77,25 @@ function App() {
     }
   };
 
-  // 新しい商品を登録してAI予測を実行する関数
+  // 新しい商品をDBに登録してAI予測を実行する関数
   const handleAddItem = async (e) => {
     e.preventDefault();
     if (!newName.trim() || newBaked < 1) return;
 
     setIsAdding(true);
-    const nextId = data.alerts.length > 0
-      ? Math.max(...data.alerts.map((a) => a.item_id)) + 1
-      : 104;
-
     try {
-      const res = await fetch(`${API_BASE_URL}/api/predict`, {
+      const res = await fetch(`${API_BASE_URL}/api/items`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          item_id: nextId,
-          baked_count: Number(newBaked),
+          item_name: newName.trim(),
           category: newCategory,
+          price: Number(newPrice),
+          baked_count: Number(newBaked),
         }),
       });
-      const predicted = await res.json();
-
-      const newItem = {
-        item_id: nextId,
-        item_name: newName.trim(),
-        category: newCategory,
-        price: Number(newPrice),
-        baked_count: Number(newBaked),
-        predicted_unsold: predicted.predicted_unsold,
-        risk_level: predicted.risk_level,
-        action: {
-          discount_rate: predicted.discount_rate,
-          target_time: predicted.target_time,
-          reason: `降水量${data.weather.precipitation}mm / 前日比${data.weather.temp_diff}℃（${CATEGORY_LABELS[newCategory]}）`,
-        },
-      };
+      if (!res.ok) throw new Error("登録失敗");
+      const newItem = await res.json();
 
       setData((prev) => ({
         ...prev,
@@ -124,9 +107,29 @@ function App() {
       setNewBaked(30);
     } catch (err) {
       console.error("商品追加エラー:", err);
-      alert("商品の追加に失敗しました。サーバーの接続を確認してください。");
+      alert("商品の登録に失敗しました。サーバーの接続を確認してください。");
     } finally {
       setIsAdding(false);
+    }
+  };
+
+  // 商品を削除する関数
+  const handleDeleteItem = async (itemId, itemName) => {
+    if (!window.confirm(`「${itemName}」をリストから削除しますか？`)) return;
+
+    // 画面から先に消してレスポンスを良くする
+    setData((prev) => ({
+      ...prev,
+      alerts: prev.alerts.filter((item) => item.item_id !== itemId),
+    }));
+
+    try {
+      await fetch(`${API_BASE_URL}/api/items/${itemId}`, {
+        method: 'DELETE',
+      });
+    } catch (err) {
+      console.error("削除エラー:", err);
+      alert("削除の保存に失敗しました。再読み込みして確認してください。");
     }
   };
 
@@ -209,14 +212,14 @@ function App() {
               cursor: isAdding ? 'wait' : 'pointer',
             }}
           >
-            {isAdding ? 'AIが予測を計算中...' : '商品を登録して余剰を予測する'}
+            {isAdding ? 'データベースに保存・予測中...' : '商品を登録して余剰を予測する'}
           </button>
         </form>
       </section>
 
       {/* 商品一覧・予測カード */}
       <main style={{ marginTop: 24 }}>
-        <h2 style={{ fontSize: 18 }}>本日の売れ残り予測・仕込み調整</h2>
+        <h2 style={{ fontSize: 18 }}>本日の売れ残り予測・仕込み調整（{data.alerts.length}品）</h2>
         {data.alerts.map((item) => {
           const isApplied = appliedIds.includes(item.item_id);
           const badgeColor = item.risk_level === 'HIGH' ? '#ff4d4f' : item.risk_level === 'MEDIUM' ? '#faad14' : '#52c41a';
@@ -237,9 +240,28 @@ function App() {
                   <h3 style={{ margin: 0 }}>{item.item_name}</h3>
                   <span style={{ fontSize: 12, color: '#888' }}>定価: {item.price}円</span>
                 </div>
-                <span style={{ backgroundColor: badgeColor, color: '#fff', padding: '4px 10px', borderRadius: 12, fontSize: 12, fontWeight: 'bold' }}>
-                  リスク: {item.risk_level}
-                </span>
+
+                {/* 右上：リスクバッジ ＋ 削除ボタン */}
+                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}>
+                  <span style={{ backgroundColor: badgeColor, color: '#fff', padding: '4px 10px', borderRadius: 12, fontSize: 12, fontWeight: 'bold' }}>
+                    リスク: {item.risk_level}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteItem(item.item_id, item.item_name)}
+                    style={{
+                      backgroundColor: 'transparent',
+                      border: '1px solid #ddd',
+                      color: '#888',
+                      borderRadius: 4,
+                      padding: '2px 8px',
+                      fontSize: 11,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    🗑️ 削除
+                  </button>
+                </div>
               </div>
 
               {/* 仕込み数の調整コントロール */}
