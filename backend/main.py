@@ -6,10 +6,9 @@ from pydantic import BaseModel
 from typing import Optional, List
 import requests
 import pandas as pd
-import numpy as np
 import lightgbm as lgb
 import joblib
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from supabase import create_client, Client
 from predictor import BreadPredictor
 
@@ -80,12 +79,25 @@ def fetch_weather():
         "is_rainy": is_rainy
     }
 
+def fetch_all_sales_history() -> list:
+    """Supabaseのsales_historyから全件（3年分＋日々の記録）をページング取得する"""
+    all_records = []
+    batch_size = 1000
+    start = 0
+    while True:
+        res = supabase.table("sales_history").select("*").range(start, start + batch_size - 1).execute()
+        data = res.data or []
+        all_records.extend(data)
+        if len(data) < batch_size:
+            break
+        start += batch_size
+    return all_records
+
 def run_retrain_from_db() -> int:
-    """Supabaseのsales_historyから実績を取得してAIモデルを再学習する共通関数"""
+    """Supabaseのsales_history（過去3年分＋日々の実績）のみを参照してAIモデルを学習する"""
     global predictor
     try:
-        hist_res = supabase.table("sales_history").select("*").execute()
-        records = hist_res.data or []
+        records = fetch_all_sales_history()
     except Exception as e:
         print(f"履歴取得スキップ: {e}")
         return 0
@@ -93,29 +105,9 @@ def run_retrain_from_db() -> int:
     if len(records) == 0:
         return 0
 
-    np.random.seed(42)
-    base_rows = []
-    for _ in range(300):
-        cat_id = np.random.choice([101, 102, 103])
-        dow = np.random.randint(0, 7)
-        wknd = 1 if dow in [5, 6] else 0
-        t_max = round(np.random.uniform(5.0, 32.0), 1)
-        t_diff = round(np.random.uniform(-6.0, 6.0), 1)
-        rainy = np.random.choice([0, 1], p=[0.75, 0.25])
-        baked = np.random.randint(5, 100)
+    recent_cutoff = str(date.today() - timedelta(days=30))
+    train_rows = []
 
-        base_demand = 35 if cat_id == 101 else (25 if cat_id == 102 else 32)
-        if wknd:
-            base_demand += 8
-        if rainy and cat_id == 102:
-            base_demand -= 10
-        if t_diff <= -3.0 and cat_id == 101:
-            base_demand += 6
-
-        unsold = max(0, min(baked, int(round(baked - base_demand + np.random.normal(0, 2)))))
-        base_rows.append([cat_id, dow, wknd, t_max, t_diff, rainy, baked, unsold])
-
-    real_rows = []
     for r in records:
         ai_cat_id = CATEGORY_TO_AI_ID.get(r["category"], 103)
         row = [
@@ -128,21 +120,23 @@ def run_retrain_from_db() -> int:
             r["baked_count"],
             r["actual_unsold"]
         ]
-        for _ in range(10):
-            real_rows.append(row)
+        # 直近30日以内の最新データは店舗の現在トレンドとして5倍重視して学習
+        weight = 5 if str(r.get("recorded_date", "")) >= recent_cutoff else 1
+        for _ in range(weight):
+            train_rows.append(row)
 
     columns = ["item_id", "day_of_week", "is_weekend", "temp_max", "temp_diff", "is_rainy", "baked_count", "unsold_count"]
-    df = pd.DataFrame(base_rows + real_rows, columns=columns)
+    df = pd.DataFrame(train_rows, columns=columns)
 
     X = df[["item_id", "day_of_week", "is_weekend", "temp_max", "temp_diff", "is_rainy", "baked_count"]]
     y = df["unsold_count"]
 
-    new_model = lgb.LGBMRegressor(n_estimators=100, learning_rate=0.05, random_state=42, verbose=-1)
+    new_model = lgb.LGBMRegressor(n_estimators=120, learning_rate=0.05, random_state=42, verbose=-1)
     new_model.fit(X, y)
 
     joblib.dump(new_model, "model.pkl")
     predictor = BreadPredictor("model.pkl")
-    print(f"AIモデルを再学習しました（使用実績: {len(records)}件）")
+    print(f"DBデータ（{len(records)}件）からAIモデルを学習しました")
     return len(records)
 
 @app.on_event("startup")
@@ -197,10 +191,9 @@ def get_dashboard():
     db_res = supabase.table("bread_items").select("*").order("item_id", desc=True).execute()
     items = db_res.data or []
 
-    hist_res = supabase.table("sales_history").select("*").order("id", desc=True).limit(10).execute()
+    hist_res = supabase.table("sales_history").select("*").order("recorded_date", desc=True).order("id", desc=True).limit(10).execute()
     history_list = hist_res.data or []
 
-    # 今日の日付ですでに記録があるか判定する
     today_str = str(date.today())
     today_check = supabase.table("sales_history").select("id").eq("recorded_date", today_str).limit(1).execute()
     is_recorded_today = len(today_check.data or []) > 0
@@ -279,7 +272,6 @@ def delete_item(item_id: int):
     supabase.table("bread_items").delete().eq("item_id", item_id).execute()
     return {"status": "deleted", "item_id": item_id}
 
-# 全商品の実測売れ残り数を一括保存し、その場でAI再学習まで自動実行する（同日重複はブロック）
 @app.post("/api/records/bulk")
 def record_bulk_actuals(req: BulkRecordRequest):
     if not req.records:
@@ -287,7 +279,6 @@ def record_bulk_actuals(req: BulkRecordRequest):
 
     today_str = str(date.today())
 
-    # すでに本日分が記録済みかチェック
     existing = supabase.table("sales_history").select("id").eq("recorded_date", today_str).limit(1).execute()
     if existing.data and len(existing.data) > 0:
         raise HTTPException(status_code=400, detail=f"本日（{today_str}）の実績はすでに記録済みです。1日に2回保存することはできません。")
