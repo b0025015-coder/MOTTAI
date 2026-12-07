@@ -1,5 +1,13 @@
-import { useState } from 'react'
+import { StrictMode } from 'react'
+import { createRoot } from 'react-dom/client'
+import './index.css' // ← この行があるか確認
+import App from './App.jsx'
 
+createRoot(document.getElementById('root')).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+)
 // チームで合意したモックJSONデータ
 const initialData = {
   date: "2026-11-09",
@@ -163,10 +171,10 @@ export default function App() {
                 <div
                   key={item.item_id}
                   className={`rounded-2xl p-5 shadow-sm border transition-all ${applied
-                      ? "bg-slate-100/80 border-emerald-300"
-                      : isHighRisk
-                        ? "bg-white border-red-300 ring-1 ring-red-200"
-                        : "bg-white border-slate-200"
+                    ? "bg-slate-100/80 border-emerald-300"
+                    : isHighRisk
+                      ? "bg-white border-red-300 ring-1 ring-red-200"
+                      : "bg-white border-slate-200"
                     }`}
                 >
                   <div className="flex justify-between items-start mb-3">
@@ -178,8 +186,8 @@ export default function App() {
                     ) : (
                       <span
                         className={`text-xs px-2.5 py-1 rounded-full font-bold ${isHighRisk
-                            ? "bg-red-500 text-white"
-                            : "bg-emerald-100 text-emerald-800"
+                          ? "bg-red-500 text-white"
+                          : "bg-emerald-100 text-emerald-800"
                           }`}
                       >
                         {isHighRisk ? "警戒 (HIGH)" : "順調 (LOW)"}
