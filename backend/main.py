@@ -93,7 +93,6 @@ def run_retrain_from_db() -> int:
     if len(records) == 0:
         return 0
 
-    # ベースとなる標準データ（コールドスタート防止用の基礎知識）を生成
     np.random.seed(42)
     base_rows = []
     for _ in range(300):
@@ -116,7 +115,6 @@ def run_retrain_from_db() -> int:
         unsold = max(0, min(baked, int(round(baked - base_demand + np.random.normal(0, 2)))))
         base_rows.append([cat_id, dow, wknd, t_max, t_diff, rainy, baked, unsold])
 
-    # Supabaseに溜まった店舗のリアル実績データを追加（店舗の実態を強く反映させるため10倍重み付け）
     real_rows = []
     for r in records:
         ai_cat_id = CATEGORY_TO_AI_ID.get(r["category"], 103)
@@ -147,7 +145,6 @@ def run_retrain_from_db() -> int:
     print(f"AIモデルを再学習しました（使用実績: {len(records)}件）")
     return len(records)
 
-# サーバー起動時（スリープ復帰時）にも自動でDBの実績を学習する
 @app.on_event("startup")
 def startup_retrain():
     run_retrain_from_db()
@@ -203,6 +200,11 @@ def get_dashboard():
     hist_res = supabase.table("sales_history").select("*").order("id", desc=True).limit(10).execute()
     history_list = hist_res.data or []
 
+    # 今日の日付ですでに記録があるか判定する
+    today_str = str(date.today())
+    today_check = supabase.table("sales_history").select("id").eq("recorded_date", today_str).limit(1).execute()
+    is_recorded_today = len(today_check.data or []) > 0
+
     alerts = []
     for item in items:
         result = predict_with_weather(item["item_id"], item["baked_count"], item.get("category"), weather_info)
@@ -223,6 +225,8 @@ def get_dashboard():
 
     return {
         "store_name": "焼きたてパン 陽だまり",
+        "today_date": today_str,
+        "is_recorded_today": is_recorded_today,
         "recent_history": history_list,
         "weather": {
             "summary": "雨天警戒" if weather_info["is_rainy"] else "通常天候",
@@ -275,17 +279,23 @@ def delete_item(item_id: int):
     supabase.table("bread_items").delete().eq("item_id", item_id).execute()
     return {"status": "deleted", "item_id": item_id}
 
-# 全商品の実測売れ残り数を一括保存し、その場でAI再学習まで自動実行する
+# 全商品の実測売れ残り数を一括保存し、その場でAI再学習まで自動実行する（同日重複はブロック）
 @app.post("/api/records/bulk")
 def record_bulk_actuals(req: BulkRecordRequest):
     if not req.records:
         raise HTTPException(status_code=400, detail="記録する商品がありません")
 
+    today_str = str(date.today())
+
+    # すでに本日分が記録済みかチェック
+    existing = supabase.table("sales_history").select("id").eq("recorded_date", today_str).limit(1).execute()
+    if existing.data and len(existing.data) > 0:
+        raise HTTPException(status_code=400, detail=f"本日（{today_str}）の実績はすでに記録済みです。1日に2回保存することはできません。")
+
     weather_info = fetch_weather()
     now = datetime.now()
     day_of_week = now.weekday()
     is_weekend = 1 if day_of_week in [5, 6] else 0
-    today_str = str(date.today())
 
     rows_to_insert = []
     for item in req.records:
@@ -307,7 +317,6 @@ def record_bulk_actuals(req: BulkRecordRequest):
     if not res.data:
         raise HTTPException(status_code=500, detail="実績の一括保存に失敗しました")
 
-    # 保存完了後、そのまま自動でAIを再学習する
     run_retrain_from_db()
 
     return {
