@@ -1,67 +1,45 @@
+// mottai/frontend/src/App.jsx
 import { useState, useEffect } from 'react';
 
-const API_BASE_URL = 'https://mottai-0jcp.onrender.com';
+const API_BASE_URL = 'https://mottai.onrender.com'; // 自分たちのRender URL
 
-// 新規商品追加時やAPIエラー時にフロント側でリスク・予測を計算する関数
-function calculateLocalPrediction(bakedCount, weather) {
-  let unsoldRatio = 0.2; // 基本余剰率 20%
-  if (weather?.precipitation > 0 || weather?.summary?.includes('雨')) {
-    unsoldRatio += 0.2; // 雨なら客足減で余剰増
-  }
-  if (weather?.temp_diff <= -3) {
-    unsoldRatio += 0.05;
-  }
-
-  const predicted_unsold = Math.max(0, Math.round(bakedCount * unsoldRatio));
-  const rate = bakedCount > 0 ? predicted_unsold / bakedCount : 0;
-
-  if (rate >= 0.35) {
-    return {
-      predicted_unsold,
-      risk_level: 'HIGH',
-      discount_rate: 30,
-      target_time: '15:00',
-      reason: '天候悪化・仕込み過多による売れ残りリスク大（自動試算）',
-    };
-  } else if (rate >= 0.2) {
-    return {
-      predicted_unsold,
-      risk_level: 'MEDIUM',
-      discount_rate: 20,
-      target_time: '16:00',
-      reason: '夕方以降の客足鈍化を想定した早めの値引き推奨（自動試算）',
-    };
-  }
-  return {
-    predicted_unsold,
-    risk_level: 'LOW',
-    discount_rate: 0,
-    target_time: '-',
-    reason: '天候と仕込み数のバランスが良く完売見込み（自動試算）',
-  };
-}
+const CATEGORY_LABELS = {
+  savory: '惣菜・揚げパン',
+  sandwich: 'サンドイッチ・生モノ',
+  plain: '食事パン・菓子パン',
+};
 
 function App() {
   const [data, setData] = useState(null);
   const [appliedIds, setAppliedIds] = useState([]);
 
-  // 新しい商品追加フォーム用のState
-  const [newItemName, setNewItemName] = useState('');
-  const [newBakedCount, setNewBakedCount] = useState(20);
+  // 新規商品登録フォーム用の入力ステート
+  const [newName, setNewName] = useState('');
+  const [newCategory, setNewCategory] = useState('savory');
+  const [newPrice, setNewPrice] = useState(250);
+  const [newBaked, setNewBaked] = useState(30);
+  const [isAdding, setIsAdding] = useState(false);
 
   useEffect(() => {
     fetch(`${API_BASE_URL}/api/dashboard`)
       .then((res) => res.json())
       .then((resData) => setData(resData))
-      .catch((err) => console.error('取得エラー:', err));
+      .catch((err) => console.error("取得エラー:", err));
   }, []);
 
-  // 焼成数を変更して再計算させる関数（-5/+5ボタン ＆ 直接入力の両対応）
-  const handleCountChange = async (itemId, rawValue) => {
-    const newCount = Number(rawValue);
-    if (isNaN(newCount) || newCount < 0) return;
+  // 焼成数を変更してバックエンドに再計算させる関数
+  const handleCountChange = async (itemId, rawValue, category) => {
+    const newCount = parseInt(rawValue, 10);
+    if (isNaN(newCount) || newCount < 1) {
+      setData((prev) => ({
+        ...prev,
+        alerts: prev.alerts.map((item) =>
+          item.item_id === itemId ? { ...item, baked_count: rawValue === '' ? '' : 1 } : item
+        ),
+      }));
+      return;
+    }
 
-    // 1. まず画面上の焼成数を即座に更新
     setData((prev) => ({
       ...prev,
       alerts: prev.alerts.map((item) =>
@@ -69,17 +47,12 @@ function App() {
       ),
     }));
 
-    if (newCount === 0) return;
-
-    // 2. B君の POST API を叩いて予測を再計算（未登録商品やエラー時はローカル計算にフォールバック）
     try {
       const res = await fetch(`${API_BASE_URL}/api/predict`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ item_id: itemId, baked_count: newCount }),
+        body: JSON.stringify({ item_id: itemId, baked_count: newCount, category }),
       });
-
-      if (!res.ok) throw new Error('Predict API error');
       const updated = await res.json();
 
       setData((prev) => ({
@@ -99,83 +72,73 @@ function App() {
             : item
         ),
       }));
-    } catch {
-      // 新規追加した商品などバックエンドDBに無いIDの場合はフロント側で即座に再計算
-      setData((prev) => {
-        const localPred = calculateLocalPrediction(newCount, prev.weather);
-        return {
-          ...prev,
-          alerts: prev.alerts.map((item) =>
-            item.item_id === itemId
-              ? {
-                ...item,
-                predicted_unsold: localPred.predicted_unsold,
-                risk_level: localPred.risk_level,
-                action: {
-                  discount_rate: localPred.discount_rate,
-                  target_time: localPred.target_time,
-                  reason: localPred.reason,
-                },
-              }
-              : item
-          ),
-        };
-      });
+    } catch (err) {
+      console.error("再計算エラー:", err);
     }
   };
 
-  // 新しい商品をリストに追加する関数
-  const handleAddItem = (e) => {
+  // 新しい商品を登録してAI予測を実行する関数
+  const handleAddItem = async (e) => {
     e.preventDefault();
-    const trimmedName = newItemName.trim();
-    const count = Number(newBakedCount);
+    if (!newName.trim() || newBaked < 1) return;
 
-    if (!trimmedName || isNaN(count) || count < 1) {
-      alert('商品名と1以上の焼成数を入力してください。');
-      return;
+    setIsAdding(true);
+    const nextId = data.alerts.length > 0
+      ? Math.max(...data.alerts.map((a) => a.item_id)) + 1
+      : 104;
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/predict`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          item_id: nextId,
+          baked_count: Number(newBaked),
+          category: newCategory,
+        }),
+      });
+      const predicted = await res.json();
+
+      const newItem = {
+        item_id: nextId,
+        item_name: newName.trim(),
+        category: newCategory,
+        price: Number(newPrice),
+        baked_count: Number(newBaked),
+        predicted_unsold: predicted.predicted_unsold,
+        risk_level: predicted.risk_level,
+        action: {
+          discount_rate: predicted.discount_rate,
+          target_time: predicted.target_time,
+          reason: `降水量${data.weather.precipitation}mm / 前日比${data.weather.temp_diff}℃（${CATEGORY_LABELS[newCategory]}）`,
+        },
+      };
+
+      setData((prev) => ({
+        ...prev,
+        alerts: [newItem, ...prev.alerts],
+      }));
+      setNewName('');
+      setNewCategory('savory');
+      setNewPrice(250);
+      setNewBaked(30);
+    } catch (err) {
+      console.error("商品追加エラー:", err);
+      alert("商品の追加に失敗しました。サーバーの接続を確認してください。");
+    } finally {
+      setIsAdding(false);
     }
-
-    const localPred = calculateLocalPrediction(count, data.weather);
-
-    const newItem = {
-      item_id: Date.now(), // 重複しない仮IDを発行
-      item_name: trimmedName,
-      baked_count: count,
-      predicted_unsold: localPred.predicted_unsold,
-      risk_level: localPred.risk_level,
-      action: {
-        discount_rate: localPred.discount_rate,
-        target_time: localPred.target_time,
-        reason: localPred.reason,
-      },
-    };
-
-    setData((prev) => ({
-      ...prev,
-      alerts: [newItem, ...prev.alerts], // 一番上に追加
-    }));
-
-    // 入力欄をリセット
-    setNewItemName('');
-    setNewBakedCount(20);
   };
 
   // 割引適用＆SNS告知文コピー関数
   const handleApplyDiscount = (item) => {
     setAppliedIds((prev) => [...prev, item.item_id]);
     const snsText = `【本日のお得情報🥐】\n当店自慢の「${item.item_name}」を本日【${item.action.target_time}】より【${item.action.discount_rate}%OFF】でご提供します！売り切れ次第終了です。ぜひお立ち寄りください！ #フードロス削減 #MOTTAI`;
-
     navigator.clipboard.writeText(snsText);
     alert(`割引を適用し、以下のSNS告知文をコピーしました！\n\n${snsText}`);
   };
 
-  if (!data) {
-    return (
-      <div style={{ padding: 24 }}>
-        AI予測データを読み込み中...（初回は30秒ほどかかる場合があります）
-      </div>
-    );
-  }
+  if (!data) return <div style={{ padding: 24 }}>AI予測データを読み込み中...（初回は30秒ほどかかる場合があります）</div>;
 
   return (
     <div style={{ padding: 20, fontFamily: 'sans-serif', maxWidth: 600, margin: '0 auto' }}>
@@ -186,120 +149,106 @@ function App() {
         </div>
       </header>
 
-      {/* ★ 新規追加：新しい商品の追加フォーム */}
-      <section
-        style={{
-          marginTop: 20,
-          padding: 16,
-          backgroundColor: '#f8f9fa',
-          borderRadius: 10,
-          border: '1px solid #e2e8f0',
-        }}
-      >
-        <h2 style={{ margin: '0 0 12px', fontSize: 16 }}>➕ 新しい商品を予測リストに追加</h2>
-        <form onSubmit={handleAddItem} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <input
-            type="text"
-            placeholder="商品名（例: 塩バターパン）"
-            value={newItemName}
-            onChange={(e) => setNewItemName(e.target.value)}
-            style={{
-              flex: '1 1 200px',
-              padding: '8px 12px',
-              borderRadius: 6,
-              border: '1px solid #ccc',
-              fontSize: 14,
-            }}
-          />
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+      {/* 新規商品登録フォーム */}
+      <section style={{ marginTop: 20, padding: 16, backgroundColor: '#fdf8f3', border: '1px solid #f0d9c4', borderRadius: 10 }}>
+        <h2 style={{ margin: '0 0 12px', fontSize: 16, color: '#8c4a19' }}>＋ 新しいパンを登録して予測</h2>
+        <form onSubmit={handleAddItem} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <input
-              type="number"
-              min="1"
-              value={newBakedCount}
-              onChange={(e) => setNewBakedCount(e.target.value)}
-              style={{
-                width: 70,
-                padding: '8px',
-                borderRadius: 6,
-                border: '1px solid #ccc',
-                fontSize: 14,
-                textAlign: 'right',
-              }}
+              type="text"
+              placeholder="商品名（例：カツサンド、塩パン）"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              required
+              style={{ flex: 2, minWidth: 160, padding: 8, borderRadius: 6, border: '1px solid #ccc' }}
             />
-            <span style={{ fontSize: 14 }}>個</span>
+            <select
+              value={newCategory}
+              onChange={(e) => setNewCategory(e.target.value)}
+              style={{ flex: 1, minWidth: 150, padding: 8, borderRadius: 6, border: '1px solid #ccc', backgroundColor: '#fff' }}
+            >
+              <option value="savory">惣菜・揚げパン</option>
+              <option value="sandwich">サンドイッチ・生モノ</option>
+              <option value="plain">食事パン・菓子パン</option>
+            </select>
+          </div>
+          <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <input
+                type="number"
+                min="1"
+                value={newPrice}
+                onChange={(e) => setNewPrice(e.target.value)}
+                required
+                style={{ width: 70, padding: 8, borderRadius: 6, border: '1px solid #ccc' }}
+              />
+              <span style={{ fontSize: 13 }}>円</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <input
+                type="number"
+                min="1"
+                value={newBaked}
+                onChange={(e) => setNewBaked(e.target.value)}
+                required
+                style={{ width: 65, padding: 8, borderRadius: 6, border: '1px solid #ccc' }}
+              />
+              <span style={{ fontSize: 13 }}>個焼成</span>
+            </div>
           </div>
           <button
             type="submit"
+            disabled={isAdding}
             style={{
-              padding: '8px 16px',
-              backgroundColor: '#2b6cb0',
-              color: '#fff',
+              padding: '10px 0',
+              backgroundColor: '#d35400',
+              color: 'white',
               border: 'none',
               borderRadius: 6,
               fontWeight: 'bold',
-              cursor: 'pointer',
-              fontSize: 14,
+              cursor: isAdding ? 'wait' : 'pointer',
             }}
           >
-            追加して予測
+            {isAdding ? 'AIが予測を計算中...' : '商品を登録して余剰を予測する'}
           </button>
         </form>
       </section>
 
-      <main style={{ marginTop: 20 }}>
+      {/* 商品一覧・予測カード */}
+      <main style={{ marginTop: 24 }}>
         <h2 style={{ fontSize: 18 }}>本日の売れ残り予測・仕込み調整</h2>
         {data.alerts.map((item) => {
           const isApplied = appliedIds.includes(item.item_id);
-          const badgeColor =
-            item.risk_level === 'HIGH'
-              ? '#ff4d4f'
-              : item.risk_level === 'MEDIUM'
-                ? '#faad14'
-                : '#52c41a';
+          const badgeColor = item.risk_level === 'HIGH' ? '#ff4d4f' : item.risk_level === 'MEDIUM' ? '#faad14' : '#52c41a';
 
           return (
-            <div
-              key={item.item_id}
-              style={{
-                border: '1px solid #ddd',
-                borderRadius: 10,
-                padding: 16,
-                marginBottom: 16,
-                backgroundColor: item.risk_level === 'HIGH' ? '#fff9f8' : '#ffffff',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <h3 style={{ margin: 0 }}>{item.item_name}</h3>
-                <span
-                  style={{
-                    backgroundColor: badgeColor,
-                    color: '#fff',
-                    padding: '4px 10px',
-                    borderRadius: 12,
-                    fontSize: 12,
-                    fontWeight: 'bold',
-                  }}
-                >
+            <div key={item.item_id} style={{
+              border: '1px solid #ddd',
+              borderRadius: 10,
+              padding: 16,
+              marginBottom: 16,
+              backgroundColor: item.risk_level === 'HIGH' ? '#fff9f8' : '#ffffff'
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                <div>
+                  <span style={{ display: 'inline-block', fontSize: 11, backgroundColor: '#eee', color: '#555', padding: '2px 8px', borderRadius: 4, marginBottom: 4 }}>
+                    {CATEGORY_LABELS[item.category] || 'パン'}
+                  </span>
+                  <h3 style={{ margin: 0 }}>{item.item_name}</h3>
+                  <span style={{ fontSize: 12, color: '#888' }}>定価: {item.price}円</span>
+                </div>
+                <span style={{ backgroundColor: badgeColor, color: '#fff', padding: '4px 10px', borderRadius: 12, fontSize: 12, fontWeight: 'bold' }}>
                   リスク: {item.risk_level}
                 </span>
               </div>
 
-              {/* ★ 変更：仕込み数の調整コントロール（直接入力 ＋ -5/+5ボタン） */}
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  margin: '12px 0',
-                  backgroundColor: '#f5f5f5',
-                  padding: 10,
-                  borderRadius: 6,
-                }}
-              >
+              {/* 仕込み数の調整コントロール */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '12px 0', backgroundColor: '#f5f5f5', padding: 10, borderRadius: 6 }}>
                 <span style={{ fontSize: 14 }}>本日の焼成数:</span>
                 <button
-                  onClick={() => handleCountChange(item.item_id, item.baked_count - 5)}
-                  style={{ padding: '4px 10px', fontSize: 15, cursor: 'pointer' }}
+                  type="button"
+                  onClick={() => handleCountChange(item.item_id, (Number(item.baked_count) || 0) - 5, item.category)}
+                  style={{ padding: '6px 12px', fontSize: 15, cursor: 'pointer' }}
                 >
                   -5
                 </button>
@@ -307,31 +256,29 @@ function App() {
                   type="number"
                   min="1"
                   value={item.baked_count}
-                  onChange={(e) => handleCountChange(item.item_id, e.target.value)}
+                  onChange={(e) => handleCountChange(item.item_id, e.target.value, item.category)}
                   style={{
                     width: 65,
-                    padding: '4px 6px',
-                    fontSize: 17,
+                    padding: '6px',
+                    fontSize: 16,
                     fontWeight: 'bold',
                     textAlign: 'center',
-                    borderRadius: 4,
-                    border: '1px solid #ccc',
+                    borderRadius: 6,
+                    border: '1px solid #bbb'
                   }}
                 />
-                <span style={{ fontSize: 14, fontWeight: 'bold' }}>個</span>
+                <span style={{ fontSize: 14 }}>個</span>
                 <button
-                  onClick={() => handleCountChange(item.item_id, item.baked_count + 5)}
-                  style={{ padding: '4px 10px', fontSize: 15, cursor: 'pointer' }}
+                  type="button"
+                  onClick={() => handleCountChange(item.item_id, (Number(item.baked_count) || 0) + 5, item.category)}
+                  style={{ padding: '6px 12px', fontSize: 15, cursor: 'pointer' }}
                 >
                   +5
                 </button>
               </div>
 
               <p style={{ margin: '8px 0', fontSize: 15 }}>
-                AI余剰予測:{' '}
-                <strong style={{ color: '#d9534f', fontSize: 18 }}>
-                  {item.predicted_unsold} 個
-                </strong>
+                AI余剰予測: <strong style={{ color: '#d9534f', fontSize: 18 }}>{item.predicted_unsold} 個</strong>
               </p>
               <p style={{ margin: '4px 0 12px', fontSize: 13, color: '#666' }}>
                 根拠: {item.action.reason}
@@ -339,6 +286,7 @@ function App() {
 
               {item.action.discount_rate > 0 ? (
                 <button
+                  type="button"
                   disabled={isApplied}
                   onClick={() => handleApplyDiscount(item)}
                   style={{
@@ -357,16 +305,7 @@ function App() {
                     : `${item.action.target_time} 〜 ${item.action.discount_rate}%OFF を適用 ＆ SNS告知コピー`}
                 </button>
               ) : (
-                <div
-                  style={{
-                    textAlign: 'center',
-                    padding: 8,
-                    backgroundColor: '#f6ffed',
-                    color: '#389e0d',
-                    borderRadius: 6,
-                    fontSize: 13,
-                  }}
-                >
+                <div style={{ textAlign: 'center', padding: 8, backgroundColor: '#f6ffed', color: '#389e0d', borderRadius: 6, fontSize: 13 }}>
                   ✨ 値引き不要（完売見込み）
                 </div>
               )}
