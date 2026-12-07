@@ -3,7 +3,7 @@ import os
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, List
 import requests
 import pandas as pd
 import numpy as np
@@ -42,12 +42,15 @@ class CreateItemRequest(BaseModel):
     price: int
     baked_count: int
 
-class RecordActualRequest(BaseModel):
+class RecordItem(BaseModel):
     item_id: int
     item_name: str
     category: str
     baked_count: int
     actual_unsold: int
+
+class BulkRecordRequest(BaseModel):
+    records: List[RecordItem]
 
 CATEGORY_TO_AI_ID = {
     "savory": 101,
@@ -76,6 +79,78 @@ def fetch_weather():
         "precipitation": today_rain,
         "is_rainy": is_rainy
     }
+
+def run_retrain_from_db() -> int:
+    """Supabaseのsales_historyから実績を取得してAIモデルを再学習する共通関数"""
+    global predictor
+    try:
+        hist_res = supabase.table("sales_history").select("*").execute()
+        records = hist_res.data or []
+    except Exception as e:
+        print(f"履歴取得スキップ: {e}")
+        return 0
+
+    if len(records) == 0:
+        return 0
+
+    # ベースとなる標準データ（コールドスタート防止用の基礎知識）を生成
+    np.random.seed(42)
+    base_rows = []
+    for _ in range(300):
+        cat_id = np.random.choice([101, 102, 103])
+        dow = np.random.randint(0, 7)
+        wknd = 1 if dow in [5, 6] else 0
+        t_max = round(np.random.uniform(5.0, 32.0), 1)
+        t_diff = round(np.random.uniform(-6.0, 6.0), 1)
+        rainy = np.random.choice([0, 1], p=[0.75, 0.25])
+        baked = np.random.randint(5, 100)
+
+        base_demand = 35 if cat_id == 101 else (25 if cat_id == 102 else 32)
+        if wknd:
+            base_demand += 8
+        if rainy and cat_id == 102:
+            base_demand -= 10
+        if t_diff <= -3.0 and cat_id == 101:
+            base_demand += 6
+
+        unsold = max(0, min(baked, int(round(baked - base_demand + np.random.normal(0, 2)))))
+        base_rows.append([cat_id, dow, wknd, t_max, t_diff, rainy, baked, unsold])
+
+    # Supabaseに溜まった店舗のリアル実績データを追加（店舗の実態を強く反映させるため10倍重み付け）
+    real_rows = []
+    for r in records:
+        ai_cat_id = CATEGORY_TO_AI_ID.get(r["category"], 103)
+        row = [
+            ai_cat_id,
+            r["day_of_week"],
+            r["is_weekend"],
+            r["temp_max"],
+            r["temp_diff"],
+            r["is_rainy"],
+            r["baked_count"],
+            r["actual_unsold"]
+        ]
+        for _ in range(10):
+            real_rows.append(row)
+
+    columns = ["item_id", "day_of_week", "is_weekend", "temp_max", "temp_diff", "is_rainy", "baked_count", "unsold_count"]
+    df = pd.DataFrame(base_rows + real_rows, columns=columns)
+
+    X = df[["item_id", "day_of_week", "is_weekend", "temp_max", "temp_diff", "is_rainy", "baked_count"]]
+    y = df["unsold_count"]
+
+    new_model = lgb.LGBMRegressor(n_estimators=100, learning_rate=0.05, random_state=42, verbose=-1)
+    new_model.fit(X, y)
+
+    joblib.dump(new_model, "model.pkl")
+    predictor = BreadPredictor("model.pkl")
+    print(f"AIモデルを再学習しました（使用実績: {len(records)}件）")
+    return len(records)
+
+# サーバー起動時（スリープ復帰時）にも自動でDBの実績を学習する
+@app.on_event("startup")
+def startup_retrain():
+    run_retrain_from_db()
 
 def predict_with_weather(item_id: int, baked_count: int, category: Optional[str], weather: dict):
     now = datetime.now()
@@ -125,11 +200,8 @@ def get_dashboard():
     db_res = supabase.table("bread_items").select("*").order("item_id", desc=True).execute()
     items = db_res.data or []
 
-    # 蓄積された実績件数と直近履歴も取得
     hist_res = supabase.table("sales_history").select("*").order("id", desc=True).limit(10).execute()
     history_list = hist_res.data or []
-    count_res = supabase.table("sales_history").select("id", count="exact").execute()
-    total_records = count_res.count if count_res.count is not None else len(history_list)
 
     alerts = []
     for item in items:
@@ -151,7 +223,6 @@ def get_dashboard():
 
     return {
         "store_name": "焼きたてパン 陽だまり",
-        "total_records": total_records,
         "recent_history": history_list,
         "weather": {
             "summary": "雨天警戒" if weather_info["is_rainy"] else "通常天候",
@@ -204,97 +275,43 @@ def delete_item(item_id: int):
     supabase.table("bread_items").delete().eq("item_id", item_id).execute()
     return {"status": "deleted", "item_id": item_id}
 
-# 5. 毎日の「実測売れ残り数」を気象条件とセットでDBに記録する
-@app.post("/api/records")
-def record_actual_unsold(req: RecordActualRequest):
+# 全商品の実測売れ残り数を一括保存し、その場でAI再学習まで自動実行する
+@app.post("/api/records/bulk")
+def record_bulk_actuals(req: BulkRecordRequest):
+    if not req.records:
+        raise HTTPException(status_code=400, detail="記録する商品がありません")
+
     weather_info = fetch_weather()
     now = datetime.now()
     day_of_week = now.weekday()
     is_weekend = 1 if day_of_week in [5, 6] else 0
+    today_str = str(date.today())
 
-    record_data = {
-        "recorded_date": str(date.today()),
-        "item_id": req.item_id,
-        "item_name": req.item_name,
-        "category": req.category,
-        "day_of_week": day_of_week,
-        "is_weekend": is_weekend,
-        "temp_max": weather_info["temp_max"],
-        "temp_diff": weather_info["temp_diff"],
-        "is_rainy": weather_info["is_rainy"],
-        "baked_count": req.baked_count,
-        "actual_unsold": req.actual_unsold
-    }
-    res = supabase.table("sales_history").insert(record_data).execute()
+    rows_to_insert = []
+    for item in req.records:
+        rows_to_insert.append({
+            "recorded_date": today_str,
+            "item_id": item.item_id,
+            "item_name": item.item_name,
+            "category": item.category,
+            "day_of_week": day_of_week,
+            "is_weekend": is_weekend,
+            "temp_max": weather_info["temp_max"],
+            "temp_diff": weather_info["temp_diff"],
+            "is_rainy": weather_info["is_rainy"],
+            "baked_count": item.baked_count,
+            "actual_unsold": item.actual_unsold
+        })
+
+    res = supabase.table("sales_history").insert(rows_to_insert).execute()
     if not res.data:
-        raise HTTPException(status_code=500, detail="実績の保存に失敗しました")
-    return {"status": "recorded", "record": res.data[0]}
+        raise HTTPException(status_code=500, detail="実績の一括保存に失敗しました")
 
-# 6. Supabaseに蓄積された実績データでLightGBMモデルを再学習する
-@app.post("/api/retrain")
-def retrain_model():
-    global predictor
-    hist_res = supabase.table("sales_history").select("*").execute()
-    records = hist_res.data or []
-
-    if len(records) == 0:
-        raise HTTPException(status_code=400, detail="学習するための実績データがまだありません")
-
-    # ベースとなる標準データ（コールドスタート防止用の基礎知識）を生成
-    np.random.seed(42)
-    base_rows = []
-    for _ in range(300):
-        cat_id = np.random.choice([101, 102, 103])
-        dow = np.random.randint(0, 7)
-        wknd = 1 if dow in [5, 6] else 0
-        t_max = round(np.random.uniform(5.0, 32.0), 1)
-        t_diff = round(np.random.uniform(-6.0, 6.0), 1)
-        rainy = np.random.choice([0, 1], p=[0.75, 0.25])
-        baked = np.random.randint(5, 100)
-
-        base_demand = 35 if cat_id == 101 else (25 if cat_id == 102 else 32)
-        if wknd:
-            base_demand += 8
-        if rainy and cat_id == 102:
-            base_demand -= 10
-        if t_diff <= -3.0 and cat_id == 101:
-            base_demand += 6
-
-        unsold = max(0, min(baked, int(round(baked - base_demand + np.random.normal(0, 2)))))
-        base_rows.append([cat_id, dow, wknd, t_max, t_diff, rainy, baked, unsold])
-
-    # Supabaseに溜まった店舗のリアル実績データを追加（店舗の実態を強く反映させるため重み付け）
-    real_rows = []
-    for r in records:
-        ai_cat_id = CATEGORY_TO_AI_ID.get(r["category"], 103)
-        row = [
-            ai_cat_id,
-            r["day_of_week"],
-            r["is_weekend"],
-            r["temp_max"],
-            r["temp_diff"],
-            r["is_rainy"],
-            r["baked_count"],
-            r["actual_unsold"]
-        ]
-        # リアル店舗データは基礎データより重視して学習させる（10倍重み）
-        for _ in range(10):
-            real_rows.append(row)
-
-    columns = ["item_id", "day_of_week", "is_weekend", "temp_max", "temp_diff", "is_rainy", "baked_count", "unsold_count"]
-    df = pd.DataFrame(base_rows + real_rows, columns=columns)
-
-    X = df[["item_id", "day_of_week", "is_weekend", "temp_max", "temp_diff", "is_rainy", "baked_count"]]
-    y = df["unsold_count"]
-
-    new_model = lgb.LGBMRegressor(n_estimators=100, learning_rate=0.05, random_state=42, verbose=-1)
-    new_model.fit(X, y)
-
-    joblib.dump(new_model, "model.pkl")
-    predictor = BreadPredictor("model.pkl")
+    # 保存完了後、そのまま自動でAIを再学習する
+    run_retrain_from_db()
 
     return {
-        "status": "retrained",
-        "used_records": len(records),
-        "message": f"{len(records)}件の店舗実績データを取り込んでAIを再学習しました！"
+        "status": "recorded_and_retrained",
+        "saved_count": len(rows_to_insert),
+        "message": f"本日分（{len(rows_to_insert)}品）の実績をすべて記録し、AIの学習まで完了しました！"
     }
