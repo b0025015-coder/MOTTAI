@@ -1,7 +1,7 @@
 // mottai/frontend/src/App.jsx
 import { useState, useEffect } from 'react';
 
-const API_BASE_URL = 'https://mottai.onrender.com'; // 自分たちのRender URL
+const API_BASE_URL = 'https://mottai-0jcp.onrender.com/api/dashboard'; // 自分たちのRender URL
 
 const CATEGORY_LABELS = {
   savory: '惣菜・揚げパン',
