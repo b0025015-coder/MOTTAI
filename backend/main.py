@@ -47,27 +47,23 @@ def get_weather_and_predict(item_id: int, baked_count: int):
     day_of_week = now.weekday()
     is_weekend = 1 if day_of_week in [5, 6] else 0
 
-    # 2. 【ここを変更】基準の焼成数でAI予測を行い、売れ残り率を算出して比例計算する
-    base_counts = {101: 50, 102: 30, 103: 40}
-    base_baked = base_counts.get(item_id, 40)
+    # 2. 【AI純度100%】AIモデルにそのまま焼成数を渡して売れ残り個数を直接予測させる
+    ai_item_id = item_id if item_id in [101, 102, 103] else 103
 
-    base_unsold_pred = predictor.predict_unsold(
-        item_id=item_id,
+    unsold_pred = predictor.predict_unsold(
+        item_id=ai_item_id,
         day_of_week=day_of_week,
         is_weekend=is_weekend,
         temp_max=today_temp,
         temp_diff=temp_diff,
         is_rainy=is_rainy,
-        baked_count=base_baked
+        baked_count=baked_count
     )
-    base_rate = base_unsold_pred / base_baked
 
-    # 基準より多く焼きすぎた分は売れ残りやすくなる係数を加味して計算
-    over_bake_ratio = max(1.0, baked_count / base_baked)
-    adjusted_rate = min(0.95, base_rate * (over_bake_ratio ** 0.3))
-    unsold_pred = int(round(baked_count * adjusted_rate))
+    # 焼成数より多く余る予測が出ないように安全キャップをかける
+    unsold_pred = min(baked_count, max(0, unsold_pred))
 
-    # 3. リスク判定と割引ルール（ここからは元と同じ）
+    # 3. リスク判定と割引ルール
     unsold_rate = unsold_pred / baked_count if baked_count > 0 else 0
     risk_level = "HIGH" if unsold_rate >= 0.3 else ("MEDIUM" if unsold_rate >= 0.15 else "LOW")
 
